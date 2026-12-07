@@ -35,8 +35,10 @@ jobs:
           uv python install 3.11
           uv sync --frozen
 
-      - name: Prepare config
+      - name: Prepare config & local videos
         run: |
+          mkdir -p storage/local_videos
+          cp test_assets/videos/*.mp4 storage/local_videos/
           cp config.example.toml config.toml
           python3 -c '
           from pathlib import Path
@@ -59,9 +61,9 @@ jobs:
           from app.services import task as task_service
 
           script = Path("test_assets/script.txt").read_text(encoding="utf-8").strip()
-          video_files = sorted(Path("test_assets/videos").glob("*.mp4"))
+          video_files = sorted(Path("storage/local_videos").glob("*.mp4"))
           if not video_files:
-              raise RuntimeError("No .mp4 files found in test_assets/videos")
+              raise RuntimeError("No .mp4 files found in storage/local_videos")
 
           materials = [
               MaterialInfo(provider="local", url=str(p.resolve()))
@@ -98,5 +100,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: generated-storage
-          path: storage/
+          path: storage/tasks/gh-test-001/
           if-no-files-found: warn
