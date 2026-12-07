@@ -35,25 +35,12 @@ jobs:
           uv python install 3.11
           uv sync --frozen
 
-      - name: Normalize local videos & prepare config
+      - name: Diagnose local materials & config
         run: |
-          mkdir -p resource/videos tmp_videos
-          cp test_assets/videos/* tmp_videos/ 2>/dev/null || true
-          echo "=== Raw files in test_assets/videos ==="
-          ls -la test_assets/videos/
-          for f in tmp_videos/*; do
-            [ -f "$f" ] || continue
-            base=$(basename "$f")
-            name="${base%.*}"
-            echo "Inspecting: $base"
-            ffprobe -v error -select_streams v:0 -show_entries stream=width,height,duration,codec_name -of default=nw=1 "$f" || true
-            ffmpeg -y -i "$f" \
-              -vf "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1" \
-              -c:v libx264 -preset veryfast -crf 23 -c:a aac -b:a 128k \
-              "resource/videos/${name}_9x16.mp4" </dev/null
-          done
-          echo "=== Normalized videos in resource/videos ==="
-          ls -lh resource/videos/
+          echo "=== test_assets/videos contents ==="
+          ls -la test_assets/videos/ || true
+          mkdir -p resource/videos
+          cp -v test_assets/videos/* resource/videos/ 2>/dev/null || true
           cp config.example.toml config.toml
           python3 -c '
           from pathlib import Path
@@ -62,6 +49,10 @@ jobs:
           text = text.replace("video_source = \"pexels\"", "video_source = \"local\"")
           p.write_text(text, encoding="utf-8")
           '
+          echo "=== grep local / video_source in config.toml ==="
+          grep -nE "video_source|local|material|resource" config.toml || true
+          echo "=== grep preprocess local materials in app/ ==="
+          grep -rn -C 15 "preprocess local materials" app/ || true
 
       - name: Run headless video generation
         env:
