@@ -1,0 +1,82 @@
+name: Test MoneyPrinterTurbo Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      voice_name:
+        description: "Edge-TTS 中文音色"
+        required: true
+        default: "zh-CN-YunxiNeural-Male"
+      max_clip_duration:
+        description: "单段素材最大时长（秒）"
+        required: true
+        default: "5"
+
+jobs:
+  generate-video:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Set up Python & dependencies
+        run: |
+          uv python install 3.11
+          uv sync --frozen
+
+      - name: Prepare local videos & config
+        run: |
+          mkdir -p resource/videos
+          cp test_assets/videos/*.mp4 resource/videos/
+          cp config.example.toml config.toml
+          python3 -c '
+          from pathlib import Path
+          p = Path("config.toml")
+          text = p.read_text(encoding="utf-8")
+          text = text.replace("video_source = \"pexels\"", "video_source = \"local\"")
+          p.write_text(text, encoding="utf-8")
+          '
+
+      - name: Run headless video generation
+        env:
+          VOICE_NAME: ${{ inputs.voice_name }}
+          MAX_CLIP_DURATION: ${{ inputs.max_clip_duration }}
+        run: |
+          SCRIPT_CONTENT=$(cat test_assets/script.txt)
+          uv run python -c '
+          import os
+          from app.models.schema import VideoParams
+          from app.services import task as task_service
+
+          script = os.environ["SCRIPT_CONTENT"]
+          params = VideoParams(
+              video_subject="美股洗盘与2027宏观拐点",
+              video_script=script,
+              video_terms="stock market, financial chart, gold, trading",
+              video_aspect="9:16",
+              video_concat_mode="random",
+              video_clip_duration=int(os.environ["MAX_CLIP_DURATION"]),
+              video_count=1,
+              video_source="local",
+              voice_name=os.environ["VOICE_NAME"],
+              voice_volume=1.0,
+              bgm_type="random",
+              bgm_volume=0.15,
+              subtitle_enabled=True,
+              font_size=60,
+              stroke_width=1.5,
+          )
+          task_id = "gh-test-001"
+          task_service.start(task_id=task_id, params=params)
+          print("DONE_TASK_ID:", task_id)
+          '
+
+      - name: Upload generated video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-video-mp4
+          path: storage/tasks/gh-test-001/final-1.mp4
+          if-no-files-found: warn
