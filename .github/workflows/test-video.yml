@@ -45,13 +45,13 @@ jobs:
           VOICE_NAME: ${{ inputs.voice_name }}
           MAX_CLIP_DURATION: ${{ inputs.max_clip_duration }}
         run: |
-          SCRIPT_CONTENT=$(cat test_assets/script.txt)
           uv run python -c '
           import os
+          from pathlib import Path
           from app.models.schema import VideoParams
           from app.services import task as task_service
 
-          script = os.environ["SCRIPT_CONTENT"]
+          script = Path("test_assets/script.txt").read_text(encoding="utf-8").strip()
           params = VideoParams(
               video_subject="美股洗盘与2027宏观拐点",
               video_script=script,
