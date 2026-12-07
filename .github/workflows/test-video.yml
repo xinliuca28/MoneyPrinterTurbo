@@ -3,6 +3,18 @@ name: Test MoneyPrinterTurbo Video
 on:
   workflow_dispatch:
     inputs:
+      video_source:
+        description: "素材来源（pixabay 在线 / local 本地）"
+        required: true
+        type: choice
+        default: "pixabay"
+        options:
+          - pixabay
+          - local
+      video_terms:
+        description: "Pixabay 英文搜索关键词（英文逗号分隔）"
+        required: true
+        default: "stock market, financial chart, gold, trading, city skyline, finance"
       voice_name:
         description: "Edge-TTS 中文音色"
         required: true
@@ -35,21 +47,37 @@ jobs:
           uv python install 3.11
           uv sync --frozen
 
-      - name: Prepare config & local videos
+      - name: Prepare config & materials
+        env:
+          VIDEO_SOURCE: ${{ inputs.video_source }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
         run: |
           mkdir -p storage/local_videos
-          cp test_assets/videos/*.mp4 storage/local_videos/
+          cp test_assets/videos/*.mp4 storage/local_videos/ 2>/dev/null || true
           cp config.example.toml config.toml
           python3 -c '
+          import json, os, re
           from pathlib import Path
+
+          video_source = os.environ["VIDEO_SOURCE"]
+          pixabay_key = os.environ.get("PIXABAY_API_KEY", "").strip()
+          if video_source == "pixabay" and not pixabay_key:
+              raise RuntimeError("PIXABAY_API_KEY secret is empty or not set")
+
           p = Path("config.toml")
           text = p.read_text(encoding="utf-8")
-          text = text.replace("video_source = \"pexels\"", "video_source = \"local\"")
+          text = re.sub(r"video_source\s*=\s*\"[^\"]*\"", f"video_source = \"{video_source}\"", text)
+          if pixabay_key:
+              key_json = json.dumps([pixabay_key])
+              text = re.sub(r"pixabay_api_keys\s*=\s*\[[^\]]*\]", f"pixabay_api_keys = {key_json}", text)
           p.write_text(text, encoding="utf-8")
+          print("Configured video_source:", video_source)
           '
 
       - name: Run headless video generation
         env:
+          VIDEO_SOURCE: ${{ inputs.video_source }}
+          VIDEO_TERMS: ${{ inputs.video_terms }}
           VOICE_NAME: ${{ inputs.voice_name }}
           MAX_CLIP_DURATION: ${{ inputs.max_clip_duration }}
           VIDEO_ASPECT: ${{ inputs.video_aspect }}
@@ -61,25 +89,27 @@ jobs:
           from app.services import task as task_service
 
           script = Path("test_assets/script.txt").read_text(encoding="utf-8").strip()
-          video_files = sorted(Path("storage/local_videos").glob("*.mp4"))
-          if not video_files:
-              raise RuntimeError("No .mp4 files found in storage/local_videos")
+          video_source = os.environ["VIDEO_SOURCE"]
 
-          materials = [
-              MaterialInfo(provider="local", url=str(p.resolve()))
-              for p in video_files
-          ]
-          print("Loaded local materials:", [m.url for m in materials])
+          materials = None
+          if video_source == "local":
+              video_files = sorted(Path("storage/local_videos").glob("*.mp4"))
+              if not video_files:
+                  raise RuntimeError("No .mp4 files found in storage/local_videos")
+              materials = [
+                  MaterialInfo(provider="local", url=str(p.resolve()))
+                  for p in video_files
+              ]
 
           params = VideoParams(
               video_subject="美股洗盘与2027宏观拐点",
               video_script=script,
-              video_terms="stock market, financial chart, gold, trading",
+              video_terms=os.environ["VIDEO_TERMS"],
               video_aspect=os.environ["VIDEO_ASPECT"],
               video_concat_mode="random",
               video_clip_duration=int(os.environ["MAX_CLIP_DURATION"]),
               video_count=1,
-              video_source="local",
+              video_source=video_source,
               video_materials=materials,
               voice_name=os.environ["VOICE_NAME"],
               voice_volume=1.0,
@@ -94,7 +124,7 @@ jobs:
           print("DONE_TASK_ID:", task_id)
           '
           echo "=== Generated files under storage ==="
-          find storage -maxdepth 4 -ls 2>/dev/null || true
+          find storage/tasks/gh-test-001 -maxdepth 2 -ls 2>/dev/null || true
 
       - name: Upload storage artifacts
         uses: actions/upload-artifact@v4
