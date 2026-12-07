@@ -35,12 +35,8 @@ jobs:
           uv python install 3.11
           uv sync --frozen
 
-      - name: Diagnose local materials & config
+      - name: Prepare config
         run: |
-          echo "=== test_assets/videos contents ==="
-          ls -la test_assets/videos/ || true
-          mkdir -p resource/videos
-          cp -v test_assets/videos/* resource/videos/ 2>/dev/null || true
           cp config.example.toml config.toml
           python3 -c '
           from pathlib import Path
@@ -49,10 +45,6 @@ jobs:
           text = text.replace("video_source = \"pexels\"", "video_source = \"local\"")
           p.write_text(text, encoding="utf-8")
           '
-          echo "=== grep local / video_source in config.toml ==="
-          grep -nE "video_source|local|material|resource" config.toml || true
-          echo "=== grep preprocess local materials in app/ ==="
-          grep -rn -C 15 "preprocess local materials" app/ || true
 
       - name: Run headless video generation
         env:
@@ -63,10 +55,20 @@ jobs:
           uv run python -c '
           import os
           from pathlib import Path
-          from app.models.schema import VideoParams
+          from app.models.schema import MaterialInfo, VideoParams
           from app.services import task as task_service
 
           script = Path("test_assets/script.txt").read_text(encoding="utf-8").strip()
+          video_files = sorted(Path("test_assets/videos").glob("*.mp4"))
+          if not video_files:
+              raise RuntimeError("No .mp4 files found in test_assets/videos")
+
+          materials = [
+              MaterialInfo(provider="local", url=str(p.resolve()))
+              for p in video_files
+          ]
+          print("Loaded local materials:", [m.url for m in materials])
+
           params = VideoParams(
               video_subject="美股洗盘与2027宏观拐点",
               video_script=script,
@@ -76,6 +78,7 @@ jobs:
               video_clip_duration=int(os.environ["MAX_CLIP_DURATION"]),
               video_count=1,
               video_source="local",
+              video_materials=materials,
               voice_name=os.environ["VOICE_NAME"],
               voice_volume=1.0,
               bgm_type="random",
