@@ -4,29 +4,38 @@ on:
   workflow_dispatch:
     inputs:
       video_source:
-        description: "素材来源（pixabay 在线 / local 本地）"
+        description: "素材来源（pdf_slides 按脚本时间轴 / local 本地视频 / pixabay 在线）"
         required: true
         type: choice
-        default: "pixabay"
+        default: "pdf_slides"
         options:
-          - pixabay
+          - pdf_slides
           - local
-      video_terms:
-        description: "Pixabay 英文搜索关键词（英文逗号分隔）"
+          - pixabay
+      video_concat_mode:
+        description: "拼接顺序（sequential 顺序 / random 随机，pdf_slides 固定按时间轴）"
         required: true
-        default: "stock market, financial chart, gold, trading, city skyline, finance"
+        type: choice
+        default: "sequential"
+        options:
+          - sequential
+          - random
+      max_clip_duration:
+        description: "单段素材最大时长（秒，仅 local / pixabay 模式使用）"
+        required: true
+        default: "5"
       voice_name:
         description: "Edge-TTS 中文音色"
         required: true
         default: "zh-CN-YunxiNeural-Male"
-      max_clip_duration:
-        description: "单段素材最大时长（秒）"
-        required: true
-        default: "5"
       video_aspect:
         description: "输出比例（9:16 竖屏 或 16:9 横屏）"
         required: true
         default: "9:16"
+      video_terms:
+        description: "Pixabay 英文搜索关键词（仅 pixabay 模式有效）"
+        required: true
+        default: "finance, money, skyscraper, office, laptop, chart"
 
 jobs:
   generate-video:
@@ -35,9 +44,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install system ffmpeg
+      - name: Install system ffmpeg & poppler-utils
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
+          sudo apt-get update && sudo apt-get install -y ffmpeg poppler-utils
 
       - name: Install uv
         uses: astral-sh/setup-uv@v4
@@ -50,33 +59,94 @@ jobs:
       - name: Prepare config & materials
         env:
           VIDEO_SOURCE: ${{ inputs.video_source }}
+          MAX_CLIP_DURATION: ${{ inputs.max_clip_duration }}
+          VIDEO_ASPECT: ${{ inputs.video_aspect }}
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
         run: |
-          mkdir -p storage/local_videos
-          cp test_assets/videos/*.mp4 storage/local_videos/ 2>/dev/null || true
+          mkdir -p storage/local_videos storage/slide_images storage/slide_clips
+
+          if [ "$VIDEO_SOURCE" = "pdf_slides" ]; then
+            if [ ! -f "test_assets/slides.pdf" ]; then
+              echo "Error: test_assets/slides.pdf not found!"
+              exit 1
+            fi
+
+            # 1. 将 PDF 每页渲染为高分辨率 PNG
+            pdftoppm -png -r 200 test_assets/slides.pdf storage/slide_images/page
+            ls -la storage/slide_images/
+
+            # 2. 按脚本时间段定义每页时长（单位：秒）
+            # 00:00-00:12 (12s), 00:12-00:55 (43s), 00:55-01:45 (50s), 01:45-02:15 (30s), 02:15-02:30 (15s)
+            DURATIONS=(12 43 50 30 15)
+
+            if [ "$VIDEO_ASPECT" = "9:16" ]; then
+              W=1080
+              H=1920
+            else
+              W=1920
+              H=1080
+            fi
+
+            mapfile -t PAGES < <(ls storage/slide_images/page*.png | sort)
+            if [ "${#PAGES[@]}" -eq 0 ]; then
+              echo "Error: No PNG pages rendered from test_assets/slides.pdf"
+              exit 1
+            fi
+
+            > storage/slide_clips/concat_list.txt
+            idx=0
+            for img in "${PAGES[@]}"; do
+              if [ "$idx" -lt "${#DURATIONS[@]}" ]; then
+                dur="${DURATIONS[$idx]}"
+              else
+                dur=15
+              fi
+              frames=$((dur * 25))
+              clip_path=$(printf "storage/slide_clips/clip_%02d.mp4" "$((idx + 1))")
+
+              ffmpeg -y -loop 1 -i "$img" \
+                -vf "scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=#0B0F19,zoompan=z='min(zoom+0.0004,1.06)':d=${frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${W}x${H}:fps=25,format=yuv420p" \
+                -t "$dur" -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p "$clip_path"
+
+              echo "file '$(pwd)/${clip_path}'" >> storage/slide_clips/concat_list.txt
+              idx=$((idx + 1))
+            done
+
+            # 3. 严格按脚本顺序拼接成完整时间轴视频，放入 storage/local_videos/
+            ffmpeg -y -f concat -safe 0 -i storage/slide_clips/concat_list.txt \
+              -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p \
+              storage/local_videos/slides_timeline.mp4
+
+            ls -lh storage/local_videos/slides_timeline.mp4
+          elif [ "$VIDEO_SOURCE" = "local" ]; then
+            cp test_assets/videos/*.mp4 storage/local_videos/ 2>/dev/null || true
+          fi
+
           cp config.example.toml config.toml
           python3 -c '
           import json, os, re
           from pathlib import Path
 
-          video_source = os.environ["VIDEO_SOURCE"]
+          raw_source = os.environ["VIDEO_SOURCE"]
+          effective_source = "local" if raw_source in ("pdf_slides", "local") else "pixabay"
           pixabay_key = os.environ.get("PIXABAY_API_KEY", "").strip()
-          if video_source == "pixabay" and not pixabay_key:
+          if effective_source == "pixabay" and not pixabay_key:
               raise RuntimeError("PIXABAY_API_KEY secret is empty or not set")
 
           p = Path("config.toml")
           text = p.read_text(encoding="utf-8")
-          text = re.sub(r"video_source\s*=\s*\"[^\"]*\"", f"video_source = \"{video_source}\"", text)
+          text = re.sub(r"video_source\s*=\s*\"[^\"]*\"", f"video_source = \"{effective_source}\"", text)
           if pixabay_key:
               key_json = json.dumps([pixabay_key])
               text = re.sub(r"pixabay_api_keys\s*=\s*\[[^\]]*\]", f"pixabay_api_keys = {key_json}", text)
           p.write_text(text, encoding="utf-8")
-          print("Configured video_source:", video_source)
+          print("Configured effective video_source:", effective_source)
           '
 
       - name: Run headless video generation
         env:
           VIDEO_SOURCE: ${{ inputs.video_source }}
+          VIDEO_CONCAT_MODE: ${{ inputs.video_concat_mode }}
           VIDEO_TERMS: ${{ inputs.video_terms }}
           VOICE_NAME: ${{ inputs.voice_name }}
           MAX_CLIP_DURATION: ${{ inputs.max_clip_duration }}
@@ -89,10 +159,11 @@ jobs:
           from app.services import task as task_service
 
           script = Path("test_assets/script.txt").read_text(encoding="utf-8").strip()
-          video_source = os.environ["VIDEO_SOURCE"]
+          raw_source = os.environ["VIDEO_SOURCE"]
+          effective_source = "local" if raw_source in ("pdf_slides", "local") else "pixabay"
 
           materials = None
-          if video_source == "local":
+          if effective_source == "local":
               video_files = sorted(Path("storage/local_videos").glob("*.mp4"))
               if not video_files:
                   raise RuntimeError("No .mp4 files found in storage/local_videos")
@@ -100,16 +171,21 @@ jobs:
                   MaterialInfo(provider="local", url=str(p.resolve()))
                   for p in video_files
               ]
+              print("Loaded local materials:", [m.url for m in materials])
+
+          # pdf_slides 模式下总长已按脚本做成 150 秒单条完整轨道，将 clip_duration 设为 150 避免被截断
+          clip_dur = 150 if raw_source == "pdf_slides" else int(os.environ["MAX_CLIP_DURATION"])
+          concat_mode = "sequential" if raw_source == "pdf_slides" else os.environ["VIDEO_CONCAT_MODE"]
 
           params = VideoParams(
               video_subject="美股洗盘与2027宏观拐点",
               video_script=script,
               video_terms=os.environ["VIDEO_TERMS"],
               video_aspect=os.environ["VIDEO_ASPECT"],
-              video_concat_mode="random",
-              video_clip_duration=int(os.environ["MAX_CLIP_DURATION"]),
+              video_concat_mode=concat_mode,
+              video_clip_duration=clip_dur,
               video_count=1,
-              video_source=video_source,
+              video_source=effective_source,
               video_materials=materials,
               voice_name=os.environ["VOICE_NAME"],
               voice_volume=1.0,
