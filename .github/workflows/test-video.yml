@@ -31,7 +31,11 @@ on:
       video_aspect:
         description: "输出比例（9:16 竖屏 或 16:9 横屏）"
         required: true
+        type: choice
         default: "9:16"
+        options:
+          - "9:16"
+          - "16:9"
       video_terms:
         description: "Pixabay 英文搜索关键词（仅 pixabay 模式有效）"
         required: true
@@ -71,13 +75,20 @@ jobs:
               exit 1
             fi
 
+            # 0. 先校验 PDF 文件是否合法
+            pdfinfo test_assets/slides.pdf
+
             # 1. 将 PDF 每页渲染为高分辨率 PNG
             pdftoppm -png -r 200 test_assets/slides.pdf storage/slide_images/page
             ls -la storage/slide_images/
 
-            # 2. 按脚本时间段定义每页时长（单位：秒）
-            # 00:00-00:12 (12s), 00:12-00:55 (43s), 00:55-01:45 (50s), 01:45-02:15 (30s), 02:15-02:30 (15s)
-            DURATIONS=(12 43 50 30 15)
+            # 2. 动态读取 test_assets/durations.txt（支持空格或逗号分隔），默认回落到 5 段示例
+            if [ -f "test_assets/durations.txt" ]; then
+              RAW_DURS=$(tr ',' ' ' < test_assets/durations.txt | xargs)
+              read -r -a DURATIONS <<< "$RAW_DURS"
+            else
+              DURATIONS=(12 43 50 30 15)
+            fi
 
             if [ "$VIDEO_ASPECT" = "9:16" ]; then
               W=1080
@@ -95,26 +106,31 @@ jobs:
 
             > storage/slide_clips/concat_list.txt
             idx=0
+            TOTAL_DUR=0
             for img in "${PAGES[@]}"; do
               if [ "$idx" -lt "${#DURATIONS[@]}" ]; then
                 dur="${DURATIONS[$idx]}"
               else
                 dur=15
               fi
+              TOTAL_DUR=$((TOTAL_DUR + dur))
               frames=$((dur * 25))
               clip_path=$(printf "storage/slide_clips/clip_%02d.mp4" "$((idx + 1))")
 
-              ffmpeg -y -loop 1 -i "$img" \
+              # 单张图直接配合 zoompan 的 d=frames 输出，无需 -loop 1
+              ffmpeg -y -i "$img" \
                 -vf "scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=#0B0F19,zoompan=z='min(zoom+0.0004,1.06)':d=${frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${W}x${H}:fps=25,format=yuv420p" \
-                -t "$dur" -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p "$clip_path"
+                -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -an "$clip_path"
 
               echo "file '$(pwd)/${clip_path}'" >> storage/slide_clips/concat_list.txt
               idx=$((idx + 1))
             done
 
-            # 3. 严格按脚本顺序拼接成完整时间轴视频，放入 storage/local_videos/
+            echo "TOTAL_DUR=${TOTAL_DUR}" >> $GITHUB_ENV
+
+            # 3. 严格按脚本顺序拼接成完整时间轴视频
             ffmpeg -y -f concat -safe 0 -i storage/slide_clips/concat_list.txt \
-              -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p \
+              -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -an \
               storage/local_videos/slides_timeline.mp4
 
             ls -lh storage/local_videos/slides_timeline.mp4
@@ -159,6 +175,7 @@ jobs:
           from app.services import task as task_service
 
           script = Path("test_assets/script.txt").read_text(encoding="utf-8").strip()
+          subject = Path("test_assets/subject.txt").read_text(encoding="utf-8").strip() if Path("test_assets/subject.txt").exists() else "美股与宏观财经解析"
           raw_source = os.environ["VIDEO_SOURCE"]
           effective_source = "local" if raw_source in ("pdf_slides", "local") else "pixabay"
 
@@ -173,12 +190,11 @@ jobs:
               ]
               print("Loaded local materials:", [m.url for m in materials])
 
-          # pdf_slides 模式下总长已按脚本做成 150 秒单条完整轨道，将 clip_duration 设为 150 避免被截断
-          clip_dur = 150 if raw_source == "pdf_slides" else int(os.environ["MAX_CLIP_DURATION"])
+          clip_dur = int(os.environ.get("TOTAL_DUR", "150")) if raw_source == "pdf_slides" else int(os.environ["MAX_CLIP_DURATION"])
           concat_mode = "sequential" if raw_source == "pdf_slides" else os.environ["VIDEO_CONCAT_MODE"]
 
           params = VideoParams(
-              video_subject="美股洗盘与2027宏观拐点",
+              video_subject=subject,
               video_script=script,
               video_terms=os.environ["VIDEO_TERMS"],
               video_aspect=os.environ["VIDEO_ASPECT"],
